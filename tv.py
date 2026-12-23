@@ -548,7 +548,7 @@ def _cctv_video_uncached(page_url):
         v["total"] = sum(p["duration"] for p in v["playlist"])
     if not variants:
         # 部分老剧（如《武林外传》）chapters 的 mp4 url 全为空，只有 HLS 流可用
-        return _cctv_hls_variants(info, page_url)
+        return _cctv_hls_variants(info, page_url, pid)
     # 默认取最高档「超清 2M」；网络不佳时由前端自动降档兜底
     default = variants[-1]
     parts = default["playlist"]
@@ -582,14 +582,16 @@ def _https_upgrade(u):
     return "https://" + u[len("http://"):] if u.startswith("http://") else u
 
 
-def _cctv_hls_variants(info, page_url):
-    """老剧 chapters 无 mp4 地址时，改用央视接口返回的 HLS 多码率流。
+def _cctv_hls_variants(info, page_url, pid=""):
+    """老剧 chapters 无 mp4 地址时，返回可正常解码画面的 HLS 线路。
 
-    实测：hls_h5e_url 与 hls_enc_url 的视频轨带央视客户端私有混淆，普通 hls.js
-    解出来是绿色花屏（只有声音）；hls_enc2_url（国际 CDN，450/850/1200 三档）
-    与 hls_url（国内 CDN，450 档）是明文 H.264，画面正常。因此只使用这两条线路，
-    enc2 优先（画质更好且海外可达），hls_url 作为国内直连保底。
-    服务端不拉取 m3u8，直接交给浏览器 hls.js 直连；全失败时用 cdn20 地址走代理。
+    实测（Chrome 长时播放截图对比）：
+    - h5e / enc 线路视频轨带央视客户端私有混淆，普通 hls.js 解出绿色花屏（只有声音）；
+    - hls.cntv.lxdns.com 的 /asp/hls/ 线路是明文 H.264，画面稳定正常（450 档）；
+    - enc2（cdn20）国内直连时好时坏，但国际 CDN 可供 Render 海外服务器代理兜底。
+
+    因此首选按 GUID 拼出的 lxdns 线路直连（不经 Render，画面稳定），enc2 作为
+    备用直连与代理兜底；服务端不拉取 m3u8，直接交给浏览器 hls.js 解析播放。
     """
     manifest = info.get("manifest") or {}
     video = info.get("video") or {}
@@ -599,16 +601,21 @@ def _cctv_hls_variants(info, page_url):
         total = 0.0
 
     candidates = []
-    # hls_url 的 CDN 域名会轮换（qcloudcdn / lxdns 等），统一归一到实测
-    # 画面正常的 hls.cntv.lxdns.com（路径结构一致），作为国内直连保底
-    hls_url = (info.get("hls_url") or "").strip()
-    m_path = re.match(r"https?://[^/]+(/.*)", hls_url)
-    hls_normalized = ("https://hls.cntv.lxdns.com" + m_path.group(1)) if m_path else ""
-    for raw in (manifest.get("hls_enc2_url"), hls_normalized):
-        if isinstance(raw, str) and raw.strip():
-            u = _https_upgrade(raw.strip())
-            if u not in candidates:
-                candidates.append(u)
+    # 直接用 GUID 拼出已验证画面正常的国内 HLS 线路，避免 Render 海外解析时
+    # 央视按出口 IP 返回不同 CDN 域名导致拿到花屏线路
+    if pid:
+        candidates.append(
+            "https://hls.cntv.lxdns.com/asp/hls/main/0303000a/3/default/%s/main.m3u8?maxbr=1200" % pid
+        )
+    else:
+        m_path = re.match(r"https?://[^/]+(/.*)", (info.get("hls_url") or "").strip())
+        if m_path:
+            candidates.append("https://hls.cntv.lxdns.com" + m_path.group(1))
+    enc2 = (manifest.get("hls_enc2_url") or "").strip()
+    if enc2:
+        u = _https_upgrade(enc2)
+        if u not in candidates:
+            candidates.append(u)
     if not candidates:
         return {"ok": False, "error": "未找到可播放地址"}
 
