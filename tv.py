@@ -5,6 +5,7 @@
 数据源：
 - 央视《新闻联播》(tv.cctv.com/lm/xwlb)：近 30 天往期 + 当日分条，多码率变体
 - BTV《北京新闻》(btime.com)：多路码率流
+- 央视《武林外传》(tv.cctv.com/2012/12/03/VIDA1354531513618469.shtml)：全 80 集，HLS 多码率
 
 与 app.py 的网络策略保持一致：默认纯直连，不使用任何系统/环境代理。
 """
@@ -12,6 +13,7 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 
 import requests
 
@@ -35,6 +37,7 @@ BJXW_INFOFLOW = "https://pc.api.btime.com/btimeweb/infoFlow"
 BJXW_TRANS = "https://app.api.btime.com/trans"
 BJXW_PLAY = "https://app.api.btime.com/video/play"
 XWLB_DAYS = int(os.environ.get("XWLB_DAYS", "30"))   # 侧栏展示的往期天数
+WLWZ_URL = "https://tv.cctv.com/2012/12/03/VIDA1354531513618469.shtml"
 
 # ---- 缓存 ----
 _CACHE = {}
@@ -375,6 +378,68 @@ def get_bjxw(force=False):
     return payload
 
 
+# ---------------------------------------------------------------------------
+# 《武林外传》 tv.cctv.com 专辑页（全 80 集，页内 HLS 直连播放）
+# ---------------------------------------------------------------------------
+_WLWZ_ITEM_RE = re.compile(
+    r'<p><a title="([^"]*武林外传[^"]*)"[^>]*href="(https://tv\.cctv\.com/[^"]+/VID[A-Za-z0-9]+\.shtml)"',
+    re.I,
+)
+_WLWZ_EP_RE = re.compile(r"第\s*(\d+)\s*集")
+
+
+def _parse_wlwz(html):
+    """解析央视《武林外传》专辑页，按集数升序返回全部分集。"""
+    poster_m = re.search(r'<meta property="og:image" content="(//[^"]+)"', html)
+    poster = ("https:" + poster_m.group(1)) if poster_m else ""
+    items = []
+    seen = set()
+    for title, url in _WLWZ_ITEM_RE.findall(html):
+        if url in seen:
+            continue
+        seen.add(url)
+        em = _WLWZ_EP_RE.search(title)
+        ep = int(em.group(1)) if em else 0
+        items.append({
+            "title": title.strip(),
+            "cover": poster,
+            "url": url,
+            "tag": "CCTV",
+            "ep": ep,
+            "date": "",
+            "duration": "",
+            "source": "武林外传",
+            "playable": True,
+        })
+    items.sort(key=lambda x: x["ep"] or 9999)
+    return items
+
+
+def get_wlwz(force=False):
+    """《武林外传》全 80 集列表（剧集固定，缓存 24 小时）。"""
+    key = "tv:prog:wlwz"
+    if not force:
+        hit = _cache_get(key, max(TV_CACHE_TTL, 86400))
+        if hit is not None:
+            return hit
+    resp, err = http_get(WLWZ_URL, referer=WLWZ_URL)
+    if err:
+        return {"ok": False, "error": f"武林外传页面获取失败：{err}"}
+    items = _parse_wlwz(resp.text)
+    if not items:
+        return {"ok": False, "error": "未解析到武林外传分集（页面结构可能变化）"}
+    payload = {
+        "ok": True,
+        "source": "武林外传",
+        "page": WLWZ_URL,
+        "count": len(items),
+        "dates": [],
+        "items": items,
+    }
+    _cache_put(key, payload)
+    return payload
+
+
 PROGRAMS = {
     "xwlb": {
         "name": "新闻联播",
@@ -387,6 +452,12 @@ PROGRAMS = {
         "desc": "BRTV《北京新闻》每日更新完整视频",
         "getter": get_bjxw,
         "page": BJXW_URL,
+    },
+    "wlwz": {
+        "name": "武林外传",
+        "desc": "CCTV《武林外传》全 80 集，页内直连播放",
+        "getter": get_wlwz,
+        "page": WLWZ_URL,
     },
 }
 
@@ -477,7 +548,8 @@ def _cctv_video_uncached(page_url):
         v["label"] = rank_labels[i] if i < len(rank_labels) else "档位%d" % (i + 1)
         v["total"] = sum(p["duration"] for p in v["playlist"])
     if not variants:
-        return {"ok": False, "error": "未找到可播放地址"}
+        # 部分老剧（如《武林外传》）chapters 的 mp4 url 全为空，只有 HLS 流可用
+        return _cctv_hls_variants(info, page_url)
     # 默认取最高档「超清 2M」；网络不佳时由前端自动降档兜底
     default = variants[-1]
     parts = default["playlist"]
@@ -502,6 +574,97 @@ def _cctv_video_uncached(page_url):
         "playlist": parts,               # 默认档分片（兼容旧字段）
         "segments": len(parts),
         "variants": variants,            # 全部清晰度档位（前端切换/自动升档）
+        "quality": default["key"],
+    }
+
+
+def _https_upgrade(u):
+    """把 http 媒体地址升级为 https（避免 HTTPS 页面的混合内容拦截）。"""
+    return "https://" + u[len("http://"):] if u.startswith("http://") else u
+
+
+def _parse_hls_master(text, base):
+    """解析 HLS master 清单里的码率档位 -> [(bitrate, resolution, url)]。"""
+    out = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF:"):
+            continue
+        uri = ""
+        for nxt in lines[i + 1:]:
+            s = nxt.strip()
+            if s and not s.startswith("#"):
+                uri = s
+                break
+        if not uri:
+            continue
+        bm = re.search(r"BANDWIDTH=(\d+)", line)
+        rm = re.search(r"RESOLUTION=(\d+x\d+)", line)
+        out.append((
+            int(bm.group(1)) if bm else 0,
+            rm.group(1) if rm else "",
+            _https_upgrade(urllib.parse.urljoin(base, uri)),
+        ))
+    return out
+
+
+def _cctv_hls_variants(info, page_url):
+    """老剧 chapters 无 mp4 地址时，改用央视接口返回的 HLS 多码率流。
+
+    - 直连优先：manifest.hls_h5e_url（dh5ws01.v.cntv.cn，HTTPS + CORS *，
+      含 450 / 850 / 1200 三档，浏览器用 hls.js 直连播放）；
+    - 代理兜底：hls_enc2_url / hls_url 等国际 CDN 地址放进 purl，
+      Render 等海外服务器走 /api/tv/media 同源代理时可达。
+    """
+    manifest = info.get("manifest") or {}
+    video = info.get("video") or {}
+    try:
+        total = float(video.get("totalLength") or 0)
+    except (TypeError, ValueError):
+        total = 0.0
+
+    primary = (manifest.get("hls_h5e_url") or "").strip()
+    alternatives = []
+    for key in ("hls_enc2_url", "hls_url", "hls_enc_url"):
+        cand = (manifest.get(key) or info.get(key) or "").strip()
+        if cand and cand not in alternatives:
+            alternatives.append(cand)
+    if not primary:
+        primary = alternatives.pop(0) if alternatives else ""
+    if not primary:
+        return {"ok": False, "error": "未找到可播放地址"}
+
+    primary_https = _https_upgrade(primary)
+    resp, err = http_get(primary_https, referer=page_url)
+    if err or not resp or "#EXTM3U" not in resp.text:
+        return {"ok": False, "error": f"HLS 播放列表获取失败：{err or 'HTTP 异常'}"}
+    levels = _parse_hls_master(resp.text, primary_https)
+    if not levels:
+        levels = [(0, "", primary_https)]
+
+    rank_labels = ["流畅", "标清", "高清", "超清", "蓝光"]
+    fallback_master = _https_upgrade(alternatives[0]) if alternatives else primary_https
+    variants = []
+    for i, (bitrate, res, m3u8) in enumerate(sorted(levels, key=lambda x: x[0])):
+        variants.append({
+            "key": "q%d" % i,
+            "label": rank_labels[i] if i < len(rank_labels) else ("档位%d" % (i + 1)),
+            "bitrate": bitrate,
+            "resolution": res,
+            "total": total,
+            "playlist": [{"url": m3u8, "duration": total, "purl": fallback_master}],
+        })
+    default = variants[-1]
+    return {
+        "ok": True,
+        "url": default["playlist"][0]["url"],
+        "type": "hls",
+        "title": info.get("title", ""),
+        "duration": total,
+        "cover": _https_upgrade(info.get("image") or ""),
+        "playlist": default["playlist"],
+        "segments": 1,
+        "variants": variants,
         "quality": default["key"],
     }
 

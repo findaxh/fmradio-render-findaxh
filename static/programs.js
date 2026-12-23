@@ -12,6 +12,7 @@ const nowStatus = document.getElementById("nowStatus");
 const SOURCES = [
   { key: "xwlb", label: "📺 新闻联播", desc: "CCTV《新闻联播》每日更新完整视频与当日分条" },
   { key: "bjxw", label: "📡 北京新闻", desc: "BRTV《北京新闻》每日更新完整视频" },
+  { key: "wlwz", label: "🎭 武林外传", desc: "CCTV《武林外传》全 80 集，页内直连播放" },
 ];
 
 let currentSrc = "xwlb";
@@ -45,7 +46,7 @@ function renderSrcChips() {
 function renderDateChips() {
   dateChipsEl.innerHTML = "";
   if (!dates.length) {
-    dateChipsEl.innerHTML = '<span class="side-hint">该来源按节目聚合，无需选日期</span>';
+    dateChipsEl.innerHTML = '<span class="side-hint">该来源按剧集/节目列表播放，无需选日期</span>';
     return;
   }
   dates.forEach((d) => {
@@ -280,9 +281,46 @@ function playSegment(i, offset) {
   } else if (location.protocol === "https:" && u.indexOf("http://") === 0) {
     u = "https://" + u.slice(7);
   }
-  video.src = u;
-  var p = video.play();
-  if (p && p.catch) p.catch(function () { setStatus("请点击播放器中的播放按钮"); });
+  // HLS 源（如《武林外传》）：用 hls.js 在页内直连播放，不跳转外链；
+  // 直连失败时同样自动切到 /api/tv/media 同源代理（已重写 m3u8 内所有 URI）。
+  var isHls = /\.m3u8(?:[?#]|$)/i.test(seg.url);
+  var startPlay = function () {
+    var p = video.play();
+    if (p && p.catch) p.catch(function () { setStatus("请点击播放器中的播放按钮"); });
+  };
+  if (isHls) {
+    destroyHls();
+    if (window.Hls && Hls.isSupported()) {
+      currentHls = new Hls({ enableWorker: true, maxBufferLength: 60, backBufferLength: 30 });
+      currentHls.on(Hls.Events.ERROR, function (evt, data) {
+        if (!data || !data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          try { currentHls.recoverMediaError(); } catch (e) {}
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !segProxied) {
+          segProxied = true;
+          setStatus("直连失败，改用服务器代理…");
+          playSegment(segIndex, segOffset);
+          return;
+        }
+        setStatus("播放出错，请重试或换一集");
+      });
+      currentHls.loadSource(u);
+      currentHls.attachMedia(video);
+      currentHls.on(Hls.Events.MANIFEST_PARSED, startPlay);
+    } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = u;
+      startPlay();
+    } else {
+      setStatus("当前浏览器不支持 HLS 播放");
+      return;
+    }
+  } else {
+    destroyHls();
+    video.src = u;
+    startPlay();
+  }
   if (segOffset > 0.5) {
     var seek = function () {
       try { video.currentTime = segOffset; } catch (e) {}
@@ -324,8 +362,8 @@ function playItem(it) {
     .then((r) => r.json())
     .then((d) => {
       if (!d.ok) {
-        setStatus((d.error || "无法解析播放地址") + "，正在打开原页面…");
-        window.open(it.url, "_blank", "noopener");
+        // 一律页内处理，不跳转央视原页面
+        setStatus((d.error || "无法解析播放地址") + "，请稍后重试或换一集");
         return;
       }
       // 清晰度变体：服务端已按码率升序；老接口无 variants 时兜底单档
@@ -343,7 +381,7 @@ function playItem(it) {
         title: it.title,
         artist: d.title || it.source || "视频节目",
         album: it.date || "",
-        cover: it.cover || ""
+        cover: d.cover || it.cover || ""
       };
       if (player) player.setMeta(meta);
 
@@ -426,6 +464,8 @@ video.addEventListener("ended", () => {
   playSegment(idx, off);
 });
 video.addEventListener("error", () => {
+  // HLS 的错误由 hls.js 的 ERROR 事件统一处理，避免重复切代理
+  if (currentHls) return;
   // 连播中直连失败：自动改走服务器代理重试本段（混合内容/CORS/https 不通都覆盖）
   if (parts().length && segIndex < parts().length && !segProxied) {
     segProxied = true;

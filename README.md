@@ -19,7 +19,7 @@ A web-based FM radio player. Station data comes from the open-source [Radio Brow
 | 板块 | 内容 |
 | --- | --- |
 | 📻 电台 | 多国家在线 FM 电台（Radio Browser 索引），区域 + 类别筛选 |
-| 🎬 视频节目 | 《新闻联播》（近 30 天，每日完整版 + 当日分条）、《北京新闻》（近 20 期），左侧播放器 + 右侧列表，均可页内播放；支持清晰度切换与自动升/降档（流畅 418K ～ 超清 2M） |
+| 🎬 视频节目 | 《新闻联播》（近 30 天，每日完整版 + 当日分条）、《北京新闻》（近 20 期）、《武林外传》（全 80 集，页内 HLS 直连播放，不跳转外链），左侧播放器 + 右侧列表，均可页内播放；支持清晰度切换与自动升/降档（流畅 418K ～ 超清 2M） |
 
 - 🌍 **多国家/地区**：中国、全球、美国、日本、英国、韩国
 - 🏷️ **自动分类标签**：区域（中央台 / 北京 / 江苏 / 山东 …）+ 类别（新闻 / 交通 / 音乐 / 财经 / 体育 …）
@@ -179,6 +179,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fmradio
 - 电台索引：[Radio Browser](https://api.radio-browser.info)（社区维护，无 API key）
 - 《新闻联播》：央视网 <https://tv.cctv.com/lm/xwlb/index.shtml>，往期页 `tv.cctv.com/lm/xwlb/day/YYYYMMDD.shtml`，播放地址经 `vdn.apps.cntv.cn` 解析
 - 《北京新闻》：北京时间 <https://www.btime.com/btv/btvxw_bjxm>，播放地址经 `app.api.btime.com/video/play` 解析
+- 《武林外传》：央视网专辑 <https://tv.cctv.com/2012/12/03/VIDA1354531513618469.shtml>（全 80 集），播放地址经 `vdn.apps.cntv.cn` 取 HLS 多码率流（hls.js 页内直连，失败自动切 `/api/tv/media` 同源代理）
 
 本项目仅做聚合与界面呈现，不存储、不分发任何音视频内容，播放全部走浏览器直连原始来源。
 
@@ -189,7 +190,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fmradio
 | `GET /` `GET /programs` | 两个页面 |
 | `GET /api/radiobrowser?country=CN&limit=300` | 电台列表（去重 + 自动标签） |
 | `GET /api/probe?url=<流地址>` | 服务器侧检测流是否存活 |
-| `GET /api/tv/programs?src=xwlb\|bjxw` | 节目列表；`xwlb` 支持 `&date=YYYY-MM-DD` 取往期 |
+| `GET /api/tv/programs?src=xwlb\|bjxw\|wlwz` | 节目列表；`xwlb` 支持 `&date=YYYY-MM-DD` 取往期 |
 | `GET /api/tv/play?url=<节目详情页>[&gid=]` | 解析节目可直接播放的媒体地址 |
 | `GET /healthz` | 健康检查 |
 
@@ -224,13 +225,13 @@ has no effect. Set `RB_PROXY_MODE=system` only if the host can reach the interne
 ```
 .
 ├── app.py               # Flask 后端：页面 + 电台/节目 API + 同源媒体代理
-├── tv.py                # 视频节目聚合解析（新闻联播 / 北京新闻，多码率变体）
+├── tv.py                # 视频节目聚合解析（新闻联播 / 北京新闻 / 武林外传，多码率变体）
 ├── tagging.py           # 电台区域/类别标签推导 + 名称归一化（去重）
 ├── proxy_utils.py       # URL 校验与 SSRF 防护
 ├── requirements.txt     # Python 依赖（Flask, requests）
 ├── static/
 │   ├── index.html       # 📻 电台页
-│   ├── programs.html    # 🎬 视频节目页（新闻联播 / 北京新闻）
+│   ├── programs.html    # 🎬 视频节目页（新闻联播 / 北京新闻 / 武林外传）
 │   ├── style.css        # 全部样式（含响应式断点）
 │   ├── app.js           # 电台页逻辑
 │   ├── player.js        # 播放器增强（后台播放 / 全屏横屏 / 画中画）
