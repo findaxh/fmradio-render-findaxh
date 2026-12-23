@@ -322,6 +322,10 @@ function playSegment(i, offset) {
       // 手机 WebView 里 worker 跨源加载易失败，关掉 worker 更稳
       currentHls = new Hls({
         enableWorker: false,
+        // 按播放器实际尺寸限制档位：手机竖屏只用 640x360 档，
+        // 避免 720p 档在手机 WebView 上花屏/只有声音没有画面
+        capLevelToPlayerSize: true,
+        startLevel: -1,
         maxBufferLength: 30,
         maxMaxBufferLength: 60,
         backBufferLength: 30,
@@ -508,6 +512,20 @@ if (window.FMPlayer) {
 video.addEventListener("playing", () => {
   waitingStreak = 0;
   setStatus("● 播放中 · " + linkTag());
+  // 有声音但无视频帧（videoWidth=0）时自动降级到最低档，避免手机浏览器花屏
+  if (hlsSource) {
+    setTimeout(function () {
+      if (video.paused || !hlsSource) return;
+      if (!video.videoWidth || !video.videoHeight) {
+        if (currentHls && currentHls.currentLevel > 0) {
+          currentHls.currentLevel = 0;
+          setStatus("画面解码异常，已切到流畅档…");
+        } else {
+          setStatus("当前浏览器无法解码视频画面，请换用 Safari / 系统浏览器");
+        }
+      }
+    }, 2500);
+  }
 });
 video.addEventListener("timeupdate", () => {
   if (!autoQReady()) return;

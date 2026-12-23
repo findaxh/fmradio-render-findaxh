@@ -300,13 +300,19 @@ body { display: flex; flex-direction: column; min-height: 100vh; }
 
 /* 手机：单列卡片 + 更大字号与触控区，避免两列挤压 */
 @media (max-width: 600px) {
-  .topbar { padding: 12px 14px; gap: 10px; }
+  .topbar { width: 100%; padding: 12px 14px; gap: 8px; }
+  .topbar .brand { flex: 1 1 100%; }
+  .topbar .nav { flex: 1 1 100%; justify-content: flex-start; }
   .brand .logo { font-size: 24px; }
   .brand h1 { font-size: 17px; }
   .brand h1 .byline { font-size: 0.6em; }
   .nav-btn { padding: 9px 14px; font-size: 14px; }
   .toolbar { padding: 10px 14px; }
   .controls { gap: 8px; }
+  /* 手机端搜索框独占一行，避免和下拉/按钮挤成一团 */
+  .controls input { order: 1; flex: 1 1 100%; min-width: 0; }
+  .controls select { order: 2; flex: 0 0 auto; }
+  .controls .test-btn { order: 3; }
   .controls select, .controls input {
     font-size: 14px;
     padding: 11px 12px;
@@ -356,7 +362,7 @@ body { display: flex; flex-direction: column; min-height: 100vh; }
   .chips::-webkit-scrollbar { display: none; }
   .controls { flex-wrap: wrap; }
   .controls select { flex: 0 0 auto; }
-  .controls input { flex: 1 1 140px; min-width: 0; }
+  .controls input { order: 1; flex: 1 1 100%; min-width: 0; }
 }
 
 /* ============ 电视频道页 ============ */
@@ -663,9 +669,9 @@ video:-webkit-full-screen {
     gap: 12px;
   }
   /* 来源标签手机上一行横向滚动，不堆成两行 */
-  .toolbar .controls { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
-  .toolbar .controls::-webkit-scrollbar { display: none; }
-  .toolbar .nav-btn { font-size: 14px; padding: 8px 14px; }
+  .prog-toolbar .controls { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .prog-toolbar .controls::-webkit-scrollbar { display: none; }
+  .prog-toolbar .nav-btn { font-size: 14px; padding: 8px 14px; }
   .stage-info { padding: 12px 14px 14px; }
   .stage-title { font-size: 16px; }
   .stage-status { font-size: 13px; }

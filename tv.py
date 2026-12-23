@@ -585,10 +585,11 @@ def _https_upgrade(u):
 def _cctv_hls_variants(info, page_url):
     """老剧 chapters 无 mp4 地址时，改用央视接口返回的 HLS 多码率流。
 
-    - 直连优先：manifest.hls_h5e_url（国内 CDN，HTTPS + CORS *，
-      含 450 / 850 / 1200 三档，浏览器用 hls.js 直连并解析档位）；
-    - 代理兜底：hls_enc2_url / hls_url 等国际 CDN 地址放进 purl，
-      Render 等海外服务器走 /api/tv/media 同源代理时可达。
+    实测：hls_h5e_url 与 hls_enc_url 的视频轨带央视客户端私有混淆，普通 hls.js
+    解出来是绿色花屏（只有声音）；hls_enc2_url（国际 CDN，450/850/1200 三档）
+    与 hls_url（国内 CDN，450 档）是明文 H.264，画面正常。因此只使用这两条线路，
+    enc2 优先（画质更好且海外可达），hls_url 作为国内直连保底。
+    服务端不拉取 m3u8，直接交给浏览器 hls.js 直连；全失败时用 cdn20 地址走代理。
     """
     manifest = info.get("manifest") or {}
     video = info.get("video") or {}
@@ -597,28 +598,24 @@ def _cctv_hls_variants(info, page_url):
     except (TypeError, ValueError):
         total = 0.0
 
-    primary = (manifest.get("hls_h5e_url") or "").strip()
-    alternatives = []
-    for key in ("hls_enc2_url", "hls_url", "hls_enc_url"):
-        cand = (manifest.get(key) or info.get(key) or "").strip()
-        if cand and cand not in alternatives:
-            alternatives.append(cand)
-    if not primary:
-        primary = alternatives.pop(0) if alternatives else ""
-    if not primary:
+    candidates = []
+    # hls_url 的 CDN 域名会轮换（qcloudcdn / lxdns 等），统一归一到实测
+    # 画面正常的 hls.cntv.lxdns.com（路径结构一致），作为国内直连保底
+    hls_url = (info.get("hls_url") or "").strip()
+    m_path = re.match(r"https?://[^/]+(/.*)", hls_url)
+    hls_normalized = ("https://hls.cntv.lxdns.com" + m_path.group(1)) if m_path else ""
+    for raw in (manifest.get("hls_enc2_url"), hls_normalized):
+        if isinstance(raw, str) and raw.strip():
+            u = _https_upgrade(raw.strip())
+            if u not in candidates:
+                candidates.append(u)
+    if not candidates:
         return {"ok": False, "error": "未找到可播放地址"}
 
-    primary_https = _https_upgrade(primary)
-    fallback_master = _https_upgrade(alternatives[0]) if alternatives else primary_https
-    # 关键：Render 等海外服务器访问国内 CDN 的 m3u8 常被 403/超时，因此这里
-    # 不在服务端拉取清单，直接把 master 地址交给浏览器 hls.js 解析档位并直连播放；
-    # 直连失败时前端再把 fallback_master（国际 CDN）交给 /api/tv/media 同源代理。
+    primary_https = candidates[0]
+    fallback_master = next((u for u in candidates if "cdn20" in u), primary_https)
     playlist = [{"url": primary_https, "duration": total, "purl": fallback_master}]
-    directs = [primary_https]
-    for cand in alternatives:
-        u = _https_upgrade(cand)
-        if u not in directs:
-            directs.append(u)
+    directs = candidates[:]
     return {
         "ok": True,
         "url": primary_https,
