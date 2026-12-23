@@ -699,3 +699,37 @@ video:-webkit-full-screen {
   .prog-list { grid-template-columns: 1fr; }
   .tv-grid { grid-template-columns: 1fr 1fr; }
 }
+
+/* 全屏时视频必须铺满：覆盖手机端 .stage-video video 的 max-height: 40vh 限制 */
+.stage-video:fullscreen video,
+.stage-video:-webkit-full-screen video,
+.stage-video.pseudo-fullscreen video {
+  max-height: none;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+/* 手机浏览器/微信不支持 Fullscreen API 时的伪全屏兜底 */
+.stage-video.pseudo-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  width: 100vw;
+  height: 100vh;
+  aspect-ratio: auto;
+  background: #000;
+}
+.pseudo-fs-exit {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  z-index: 10000;
+  border: 1px solid rgba(255, 255, 255, .35);
+  background: rgba(0, 0, 0, .65);
+  color: #fff;
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-size: 13px;
+  cursor: pointer;
+}

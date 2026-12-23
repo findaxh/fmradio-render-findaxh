@@ -59,7 +59,23 @@
   }
 
   function hint(msg) {
-    if (typeof window.__fmPlayerHint === "function") window.__fmPlayerHint(msg);
+    if (typeof window.__fmPlayerHint === "function") {
+      window.__fmPlayerHint(msg);
+      return;
+    }
+    var el = document.getElementById("fmToast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "fmToast";
+      el.style.cssText = "position:fixed;left:50%;top:16px;transform:translateX(-50%);" +
+        "z-index:10001;background:rgba(0,0,0,.82);color:#fff;padding:8px 14px;" +
+        "border-radius:999px;font-size:12px;pointer-events:none;transition:opacity .2s";
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.style.opacity = "1";
+    clearTimeout(el._t);
+    el._t = setTimeout(function () { el.style.opacity = "0"; }, 2200);
   }
 
   // ---------- Media Session：后台播放 / 锁屏控件 ----------
@@ -165,21 +181,57 @@
       );
     });
 
-    // 全屏 + 横屏
-    var fsBtn = makeBtn("📺 全屏横屏", "全屏并自动切横屏（部分浏览器需手动转方向）", function () {
-      var req = fsRequest(fsTarget);
-      if (!req) {
-        hint("当前浏览器不支持全屏");
+    // 全屏 + 横屏：标准 Fullscreen API → 原生 video 全屏 → 伪全屏兜底
+    function isPseudoFull() {
+      return fsTarget.classList.contains("pseudo-fullscreen");
+    }
+    function exitPseudoFull() {
+      fsTarget.classList.remove("pseudo-fullscreen");
+      var btn = fsTarget.querySelector(".pseudo-fs-exit");
+      if (btn) btn.parentNode.removeChild(btn);
+      unlockOri();
+    }
+    function enterPseudoFull() {
+      fsTarget.classList.add("pseudo-fullscreen");
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pseudo-fs-exit";
+      btn.textContent = "✕ 退出全屏";
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        exitPseudoFull();
+      });
+      fsTarget.appendChild(btn);
+      lockLandscape();
+      hint("已进入全屏显示，点右上角退出");
+    }
+    var fsBtn = makeBtn("📺 全屏横屏", "全屏并尝试切横屏（部分浏览器需手动转方向）", function () {
+      if (isPseudoFull() || fsActive()) {
+        var ex = fsExit();
+        if (ex) Promise.resolve(ex.call(document)).catch(function () {});
+        exitPseudoFull();
         return;
       }
-      Promise.resolve(req.call(fsTarget))
-        .then(function () {
-          oriLocked = true;
-          return lockLandscape();
-        })
-        .catch(function () {
-          hint("全屏请求被拒绝");
-        });
+      var req = fsRequest(fsTarget);
+      if (req) {
+        Promise.resolve(req.call(fsTarget))
+          .then(function () {
+            oriLocked = true;
+            return lockLandscape();
+          })
+          .catch(function () {
+            // 微信/部分手机浏览器会拒绝元素全屏，退到 video 原生全屏或伪全屏
+            if (video.webkitEnterFullscreen) {
+              try { video.webkitEnterFullscreen(); return; } catch (e) {}
+            }
+            enterPseudoFull();
+          });
+        return;
+      }
+      if (video.webkitEnterFullscreen) {
+        try { video.webkitEnterFullscreen(); return; } catch (e) {}
+      }
+      enterPseudoFull();
     });
 
     // 画中画（iOS 切后台继续播的可靠方式）
@@ -211,6 +263,10 @@
     }
 
     mount.appendChild(bar);
+
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && isPseudoFull()) exitPseudoFull();
+    });
 
     // 退出全屏时解除方向锁定
     document.addEventListener("fullscreenchange", function () {
