@@ -184,6 +184,9 @@ var segIndex = 0;         // 当前档内的段下标
 var segOffset = 0;        // 段内起始偏移（切档续播用）
 var segProxied = false;   // 直连失败后改走服务器代理兜底
 var waitingStreak = 0;
+var hlsSource = null;     // HLS master 地址（由 hls.js 动态解析清晰度档位）
+var hlsFallback = "";     // HLS 代理兜底 master（国际 CDN）
+var hlsDuration = 0;
 
 function parts() { return (variants[curVar] && variants[curVar].playlist) || []; }
 function bufferedAhead() {
@@ -212,7 +215,16 @@ function renderQChips() {
   };
   var cur = variants[curVar];
   mk("自动 · " + cur.label, "根据缓冲自动升/降档（当前 " + cur.label + "）",
-    qMode === "auto", function () { qMode = "auto"; renderQChips(); });
+    qMode === "auto", function () {
+      qMode = "auto";
+      if (currentHls && parts()[0] && parts()[0].isMaster) {
+        curVar = variants.length - 1;
+        currentHls.currentLevel = -1;
+      } else {
+        switchQuality(variants.length - 1);
+      }
+      renderQChips();
+    });
   variants.forEach(function (v, i) {
     mk(v.label + (v.bitrate ? " " + fmtQ(v.bitrate) : ""), "手动锁定 " + v.label,
       qMode === i, function () {
@@ -234,8 +246,15 @@ function switchQuality(idx) {
   if (idx < 0 || idx >= variants.length || idx === curVar) return;
   var T = globalTime();
   curVar = idx;
-  segProxied = false;
   renderQChips();
+  var p0 = parts()[0];
+  if (currentHls && p0 && p0.isMaster) {
+    // HLS 无缝切档：直接切 hls.js level，不重新拉清单，进度不丢
+    currentHls.currentLevel = (qMode === "auto") ? -1 : idx;
+    setStatus("已切换到 " + variants[idx].label + "，从原进度继续");
+    return;
+  }
+  segProxied = false;
   playAtGlobal(T);
 }
 
@@ -254,7 +273,7 @@ function playAtGlobal(T) {
   }
   if (off < 0) off = 0;
   if (idx === ps.length - 1 && off >= (ps[idx].duration || 0)) {
-    setStatus("✓ 已播放完整内容（共 " + ps.length + " 段）");
+    setStatus("✓ 已播放完整内容" + (ps.length > 1 ? "（共 " + ps.length + " 段）" : ""));
     return;
   }
   playSegment(idx, off);
@@ -263,7 +282,7 @@ function playAtGlobal(T) {
 function playSegment(i, offset) {
   var ps = parts();
   if (i >= ps.length) {
-    setStatus("✓ 已播放完整内容（共 " + ps.length + " 段）");
+    setStatus("✓ 已播放完整内容" + (ps.length > 1 ? "（共 " + ps.length + " 段）" : ""));
     return;
   }
   segIndex = i;
@@ -308,7 +327,34 @@ function playSegment(i, offset) {
       });
       currentHls.loadSource(u);
       currentHls.attachMedia(video);
-      currentHls.on(Hls.Events.MANIFEST_PARSED, startPlay);
+      currentHls.on(Hls.Events.MANIFEST_PARSED, function (evt, data) {
+        // HLS master 的档位由浏览器端 hls.js 解析生成（服务端不拉 m3u8，
+        // 避免 Render 海外服务器访问国内 CDN 被拦导致解析失败）
+        if (hlsSource && data && data.levels && data.levels.length > 1) {
+          var labels = ["流畅", "标清", "高清", "超清", "蓝光"];
+          var master = segProxied ? (seg.purl || hlsSource) : hlsSource;
+          variants = data.levels.map(function (lv, i) {
+            return {
+              key: "q" + i,
+              label: labels[i] || ("档位" + (i + 1)),
+              bitrate: lv.bitrate || 0,
+              resolution: (lv.width && lv.height) ? lv.width + "x" + lv.height : "",
+              total: hlsDuration,
+              playlist: [{
+                url: master,
+                duration: hlsDuration,
+                purl: hlsFallback || seg.purl || master,
+                level: i,
+                isMaster: true,
+              }],
+            };
+          });
+          applyQMode();
+          renderQChips();
+          if (currentHls) currentHls.currentLevel = (qMode === "auto") ? -1 : curVar;
+        }
+        startPlay();
+      });
     } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
       video.src = u;
       startPlay();
@@ -354,6 +400,9 @@ function playItem(it) {
   segProxied = false;
   upgradePending = false;
   waitingStreak = 0;
+  hlsSource = null;
+  hlsFallback = "";
+  hlsDuration = 0;
 
   var q = "/api/tv/play?url=" + encodeURIComponent(it.url);
   if (it.gid) q += "&gid=" + encodeURIComponent(it.gid);
@@ -366,6 +415,9 @@ function playItem(it) {
         setStatus((d.error || "无法解析播放地址") + "，请稍后重试或换一集");
         return;
       }
+      hlsSource = (d.type === "hls") ? (d.hls_master || d.url) : null;
+      hlsFallback = d.hls_fallback || "";
+      hlsDuration = Number(d.duration) || 0;
       // 清晰度变体：服务端已按码率升序；老接口无 variants 时兜底单档
       variants = (d.variants && d.variants.length)
         ? d.variants
@@ -458,7 +510,7 @@ video.addEventListener("ended", () => {
     acc += d;
   }
   if (idx < 0) {
-    setStatus("✓ 已播放完整内容（共 " + ps.length + " 段）");
+    setStatus("✓ 已播放完整内容" + (ps.length > 1 ? "（共 " + ps.length + " 段）" : ""));
     return;
   }
   playSegment(idx, off);
