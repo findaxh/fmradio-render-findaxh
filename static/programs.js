@@ -185,8 +185,13 @@ var segOffset = 0;        // 段内起始偏移（切档续播用）
 var segProxied = false;   // 直连失败后改走服务器代理兜底
 var waitingStreak = 0;
 var hlsSource = null;     // HLS master 地址（由 hls.js 动态解析清晰度档位）
+var hlsDirects = [];      // 可直连的多个 CDN master（国内 CDN + 国际 CDN，均不经过 Render）
+var hlsDirectIdx = 0;     // 当前直连候选下标
+var hlsNetStreak = 0;     // 非致命网络错误连续计数，防止一直卡在「缓冲中」
 var hlsFallback = "";     // HLS 代理兜底 master（国际 CDN）
 var hlsDuration = 0;
+
+function linkTag() { return segProxied ? "服务器代理" : "直连"; }
 
 function parts() { return (variants[curVar] && variants[curVar].playlist) || []; }
 function bufferedAhead() {
@@ -288,40 +293,67 @@ function playSegment(i, offset) {
   segIndex = i;
   segOffset = offset || 0;
   var seg = ps[i];
-  // 直连优先（https 升级，绕过混合内容且不经服务器，最流畅）；
-  // 出错时 error 监听器会把 segProxied 置真并重放本段，改走同源代理兜底。
+  var isHls = /\.m3u8(?:[?#]|$)/i.test(seg.url);
+  // 直连优先（HLS 依次尝试国内 CDN / 国际 CDN，均不经过 Render）；
+  // 只有当所有直连节点都不通时，才切到 /api/tv/media 同源代理兜底。
   var u = seg.url;
-  if (segProxied) {
-    // 兜底代理用服务端解析到的原始地址（seg.purl，海外解析时为 cdn20 国际 CDN，
-    // Render 可直接访问）；国内域名 lxdns 交给浏览器直连
+  if (isHls && !segProxied && hlsDirects.length) {
+    u = hlsDirects[hlsDirectIdx] || hlsSource || u;
+  } else if (segProxied) {
     var raw = seg.purl || u;
     raw = (raw.indexOf("http") === 0) ? raw : location.origin + raw;
     u = "/api/tv/media?u=" + encodeURIComponent(raw);
   } else if (location.protocol === "https:" && u.indexOf("http://") === 0) {
     u = "https://" + u.slice(7);
   }
-  // HLS 源（如《武林外传》）：用 hls.js 在页内直连播放，不跳转外链；
-  // 直连失败时同样自动切到 /api/tv/media 同源代理（已重写 m3u8 内所有 URI）。
-  var isHls = /\.m3u8(?:[?#]|$)/i.test(seg.url);
   var startPlay = function () {
     var p = video.play();
     if (p && p.catch) p.catch(function () { setStatus("请点击播放器中的播放按钮"); });
   };
   if (isHls) {
     destroyHls();
-    if (window.Hls && Hls.isSupported()) {
-      currentHls = new Hls({ enableWorker: true, maxBufferLength: 60, backBufferLength: 30 });
+    var nativeHls = video.canPlayType("application/vnd.apple.mpegurl");
+    var isIOS = /iPad|iPhone|iPod/i.test(navigator.userAgent);
+    if (isIOS && nativeHls) {
+      // iOS 优先系统原生 HLS，比 hls.js 更稳、更省电
+      video.src = u;
+      startPlay();
+    } else if (window.Hls && Hls.isSupported()) {
+      // 手机 WebView 里 worker 跨源加载易失败，关掉 worker 更稳
+      currentHls = new Hls({
+        enableWorker: false,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 30,
+      });
       currentHls.on(Hls.Events.ERROR, function (evt, data) {
-        if (!data || !data.fatal) return;
+        if (!data) return;
+        var netErr = data.type === Hls.ErrorTypes.NETWORK_ERROR;
+        if (netErr) hlsNetStreak++;
+        else hlsNetStreak = 0;
+        // 非致命网络错误连续 3 次视为链路不通，避免一直卡在「缓冲中」
+        if (!data.fatal && !(netErr && hlsNetStreak >= 3)) return;
+        if (!data.fatal) hlsNetStreak = 0;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           try { currentHls.recoverMediaError(); } catch (e) {}
           return;
         }
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !segProxied) {
-          segProxied = true;
-          setStatus("直连失败，改用服务器代理…");
-          playSegment(segIndex, segOffset);
-          return;
+        if (netErr) {
+          // 先换下一个直连 CDN（仍不经过 Render），都失败才走同源代理
+          if (!segProxied && hlsDirectIdx + 1 < hlsDirects.length) {
+            hlsDirectIdx++;
+            hlsNetStreak = 0;
+            setStatus("当前 CDN 直连不畅，切换备用直连节点…");
+            playSegment(segIndex, segOffset);
+            return;
+          }
+          if (!segProxied) {
+            segProxied = true;
+            hlsNetStreak = 0;
+            setStatus("直连失败，改用服务器代理…");
+            playSegment(segIndex, segOffset);
+            return;
+          }
         }
         setStatus("播放出错，请重试或换一集");
       });
@@ -332,7 +364,6 @@ function playSegment(i, offset) {
         // 避免 Render 海外服务器访问国内 CDN 被拦导致解析失败）
         if (hlsSource && data && data.levels && data.levels.length > 1) {
           var labels = ["流畅", "标清", "高清", "超清", "蓝光"];
-          var master = segProxied ? (seg.purl || hlsSource) : hlsSource;
           variants = data.levels.map(function (lv, i) {
             return {
               key: "q" + i,
@@ -341,9 +372,9 @@ function playSegment(i, offset) {
               resolution: (lv.width && lv.height) ? lv.width + "x" + lv.height : "",
               total: hlsDuration,
               playlist: [{
-                url: master,
+                url: u,
                 duration: hlsDuration,
-                purl: hlsFallback || seg.purl || master,
+                purl: hlsFallback || seg.purl || u,
                 level: i,
                 isMaster: true,
               }],
@@ -378,10 +409,10 @@ function playSegment(i, offset) {
   var v = variants[curVar];
   var qtxt = v ? (v.label + (v.bitrate ? " " + fmtQ(v.bitrate) + "bps" : "")) : "";
   if (ps.length > 1) {
-    setStatus("● 播放中 · 第 " + (i + 1) + "/" + ps.length + " 段 · " + qtxt +
+    setStatus("● 播放中 · " + linkTag() + " · 第 " + (i + 1) + "/" + ps.length + " 段 · " + qtxt +
       (seg.duration ? "（" + fmtDur(seg.duration) + "）" : ""));
   } else {
-    setStatus("● 播放中 · " + qtxt);
+    setStatus("● 播放中 · " + linkTag() + " · " + qtxt);
   }
 }
 
@@ -401,6 +432,9 @@ function playItem(it) {
   upgradePending = false;
   waitingStreak = 0;
   hlsSource = null;
+  hlsDirects = [];
+  hlsDirectIdx = 0;
+  hlsNetStreak = 0;
   hlsFallback = "";
   hlsDuration = 0;
 
@@ -416,6 +450,9 @@ function playItem(it) {
         return;
       }
       hlsSource = (d.type === "hls") ? (d.hls_master || d.url) : null;
+      hlsDirects = (d.hls_directs && d.hls_directs.length) ? d.hls_directs : (hlsSource ? [hlsSource] : []);
+      hlsDirectIdx = 0;
+      hlsNetStreak = 0;
       hlsFallback = d.hls_fallback || "";
       hlsDuration = Number(d.duration) || 0;
       // 清晰度变体：服务端已按码率升序；老接口无 variants 时兜底单档
@@ -470,7 +507,7 @@ if (window.FMPlayer) {
 
 video.addEventListener("playing", () => {
   waitingStreak = 0;
-  setStatus("● 播放中");
+  setStatus("● 播放中 · " + linkTag());
 });
 video.addEventListener("timeupdate", () => {
   if (!autoQReady()) return;
@@ -480,7 +517,7 @@ video.addEventListener("timeupdate", () => {
   if (ahead < 10) upgradePending = false;
 });
 video.addEventListener("waiting", () => {
-  setStatus("缓冲中…");
+  setStatus("缓冲中…（" + linkTag() + "）");
   if (!autoQReady()) return;
   waitingStreak++;
   // 一段内连续卡 2 次且缓冲所剩无几 → 立即降档续播（进度不丢）
@@ -518,8 +555,14 @@ video.addEventListener("ended", () => {
 video.addEventListener("error", () => {
   // HLS 的错误由 hls.js 的 ERROR 事件统一处理，避免重复切代理
   if (currentHls) return;
-  // 连播中直连失败：自动改走服务器代理重试本段（混合内容/CORS/https 不通都覆盖）
   if (parts().length && segIndex < parts().length && !segProxied) {
+    // 原生 HLS：先换备用直连 CDN，仍不通再走服务器代理
+    if (hlsSource && hlsDirectIdx + 1 < hlsDirects.length) {
+      hlsDirectIdx++;
+      setStatus("当前 CDN 直连不畅，切换备用直连节点…");
+      playSegment(segIndex, segOffset);
+      return;
+    }
     segProxied = true;
     setStatus("直连失败，改用服务器代理…");
     playSegment(segIndex, segOffset);
@@ -529,6 +572,8 @@ video.addEventListener("error", () => {
 });
 
 function autoQReady() {
+  // HLS 的清晰度与升降档交给 hls.js 自己处理，避免两套 ABR 互相打架
+  if (currentHls || hlsSource) return false;
   return qMode === "auto" && variants.length > 1 && !video.paused && video.readyState > 0;
 }
 

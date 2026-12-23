@@ -614,6 +614,11 @@ def _cctv_hls_variants(info, page_url):
     # 不在服务端拉取清单，直接把 master 地址交给浏览器 hls.js 解析档位并直连播放；
     # 直连失败时前端再把 fallback_master（国际 CDN）交给 /api/tv/media 同源代理。
     playlist = [{"url": primary_https, "duration": total, "purl": fallback_master}]
+    directs = [primary_https]
+    for cand in alternatives:
+        u = _https_upgrade(cand)
+        if u not in directs:
+            directs.append(u)
     return {
         "ok": True,
         "url": primary_https,
@@ -632,6 +637,7 @@ def _cctv_hls_variants(info, page_url):
         }],
         "quality": "q0",
         "hls_master": primary_https,
+        "hls_directs": directs,
         "hls_fallback": fallback_master,
     }
 
